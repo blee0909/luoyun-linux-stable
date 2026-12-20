@@ -1,0 +1,22 @@
+{
+  "profile_dir": "/opt/luoyun-stable/profiles",
+  "mixed_port": 7890,
+  "probe_port": 17891,
+  "api_addr": "127.0.0.1:9090",
+  "enable_tun": false,
+  "probe_interval_sec": 10,
+  "fast_recheck_sec": 2,
+  "rescore_interval_sec": 900,
+  "fail_threshold": 2,
+  "flap_window_size": 5,
+  "flap_fail_threshold": 2,
+  "latency_warn_ms": 2500,
+  "entry_cooldown_sec": 300,
+  "entry_fail_penalty": 20.0,
+  "hysteresis_margin": 0.25,
+  "speed_probe_bytes": 16777216,
+  "speed_probe_sec": 5,
+  "min_good_mbps": 5.0,
+  "speed_url": "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb",
+  "probe_url": "https://cp.cloudflare.com/generate_204"
+}

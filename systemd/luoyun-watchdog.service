@@ -1,0 +1,14 @@
+[Unit]
+Description=Luoyun Cross-Entry Stability Watchdog
+After=luoyun-core.service
+BindsTo=luoyun-core.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/luoyun-stable
+ExecStart=/usr/bin/python3 -u /opt/luoyun-stable/luoyun_stable.py watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,31 @@
+# Secrets, credentials, and personal subscriptions (NEVER commit)
+.env
+*.env
+profiles/
+*.yaml
+*.yml
+runtime-config.yaml
+settings.json
+
+# Runtime state, logs, and benchmark reports
+state.json
+meta.json
+*.log
+*_report.json
+stress_report.json
+soak_report.json
+
+# Binaries and Geo databases (fetched by scripts/install.sh)
+mihomo
+mihomo.gz
+*.dat
+*.mmdb
+*.metadb
+*.deb
+*.zip
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,16 @@
+[Unit]
+Description=Luoyun Hardened Mihomo Core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/luoyun-stable
+ExecStartPre=/usr/local/bin/luoyun-ctl build
+ExecStart=/opt/luoyun-stable/mihomo -d /opt/luoyun-stable -f /opt/luoyun-stable/runtime-config.yaml
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
