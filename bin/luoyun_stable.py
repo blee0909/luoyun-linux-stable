@@ -34,9 +34,13 @@ DEFAULT_SETTINGS = {
     'fast_recheck_sec': 2,
     'rescore_interval_sec': 900,
     'fail_threshold': 2,
-    'flap_window_size': 5,
+    'flap_window_size': 8,
     'flap_fail_threshold': 2,
-    'latency_warn_ms': 2500,
+    'latency_warn_ms': 1500,
+    'latency_degraded_ms': 1100,
+    'degraded_streak_threshold': 3,
+    'brownout_ratio': 0.60,
+    'brownout_max_target_ms': 1000,
     'entry_cooldown_sec': 300,
     'entry_fail_penalty': 20.0,
     'hysteresis_margin': 0.25,
@@ -492,7 +496,9 @@ class Watchdog:
         self.entry_cooldowns = {}
         self.entry_fail_times = collections.defaultdict(list)
         self.fail_streak = 0
-        self.probe_window = collections.deque(maxlen=int(settings.get('flap_window_size', 5)))
+        self.degraded_streak = 0
+        self.recent_ttfbs = collections.deque(maxlen=3)
+        self.probe_window = collections.deque(maxlen=int(settings.get('flap_window_size', 8)))
         self.failover_events = []
         self.last_rescore = 0.0
         self.force_rescore = False
@@ -673,6 +679,8 @@ class Watchdog:
             close_connections(self.settings)
             self.active_node = new_node
             self.fail_streak = 0
+            self.degraded_streak = 0
+            self.recent_ttfbs.clear()
             self.probe_window.clear()
             evt = {
                 'time': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -697,34 +705,52 @@ class Watchdog:
                 self._rescore_lock.release()
         threading.Thread(target=_bg, daemon=True).start()
 
-    def failover(self, reason):
+    def failover(self, reason, is_soft=False, cur_ttfb_ms=None):
         t0 = time.monotonic()
         bad_node = self.active_node or get_group_now(self.settings, '自动最优')
         bad_entry = self._entry_of(bad_node) if bad_node else None
-        if bad_entry:
-            self.entry_fail_times[bad_entry].append(time.time())
-            nfail = self._entry_recent_fails(bad_entry)
-            cd = min(1200, int(self.settings['entry_cooldown_sec']) * (2 ** min(nfail - 1, 2)))
-            self.entry_cooldowns[bad_entry] = time.time() + cd
-            log(f'Entry {bad_entry} placed on {cd}s cooldown (recent_fails={nfail})')
 
         order = [c['name'] for c in self.ranked if c['entry'] != bad_entry and not self._is_entry_cooled(c['entry'])]
         order += [c['name'] for c in self.ranked if c['name'] not in order and c['name'] != bad_node]
 
         probe_proxy = f"http://127.0.0.1:{self.settings['probe_port']}"
+        max_target_ms = None
+        if is_soft and cur_ttfb_ms is not None:
+            ratio = float(self.settings.get('brownout_ratio', 0.60))
+            cap_ms = float(self.settings.get('brownout_max_target_ms', 1000))
+            max_target_ms = min(cap_ms, cur_ttfb_ms * ratio)
+
         chosen = None
         for cand in order:
             with self._probe_lock:
                 set_group(self.settings, '测速通道', cand)
                 ok, ms = probe_http(probe_proxy, self.settings['probe_url'], timeout_s=3.0)
-            if ok:
-                chosen = cand
-                log(f'Verified failover target {cand} ({self._entry_of(cand)}) ok in {ms}ms')
-                break
+            if ok and ms is not None:
+                if max_target_ms is None or ms < max_target_ms:
+                    chosen = cand
+                    log(f'Verified failover target {cand} ({self._entry_of(cand)}) ok in {ms}ms' + (f' (< {max_target_ms:.0f}ms)' if max_target_ms else ''))
+                    break
 
         if chosen:
+            if bad_entry:
+                self.entry_fail_times[bad_entry].append(time.time())
+                nfail = self._entry_recent_fails(bad_entry)
+                cd = min(1200, int(self.settings['entry_cooldown_sec']) * (2 ** min(nfail - 1, 2)))
+                self.entry_cooldowns[bad_entry] = time.time() + cd
+                log(f'Entry {bad_entry} placed on {cd}s cooldown (recent_fails={nfail})')
             self._switch_active(chosen, reason=f'{reason} ({round(time.monotonic()-t0, 2)}s)')
+        elif is_soft:
+            # Local ISP/Wi-Fi likely degraded globally; do not flap when no cross-entry candidate is clearly faster
+            log(f'Skipping soft brownout switch ({reason}): no cross-entry candidate faster than {max_target_ms:.0f}ms')
+            self.fail_streak = 0
+            self.degraded_streak = 0
+            self.probe_window.clear()
         else:
+            if bad_entry:
+                self.entry_fail_times[bad_entry].append(time.time())
+                nfail = self._entry_recent_fails(bad_entry)
+                cd = min(1200, int(self.settings['entry_cooldown_sec']) * (2 ** min(nfail - 1, 2)))
+                self.entry_cooldowns[bad_entry] = time.time() + cd
             log('All cached candidates failed! Triggering emergency rescore...')
             self.start_async_rescore(allow_switch=True)
         self._save_state()
@@ -754,6 +780,9 @@ class Watchdog:
 
         main_proxy = f"http://127.0.0.1:{self.settings['mixed_port']}"
         flap_thresh = int(self.settings.get('flap_fail_threshold', 2))
+        warn_ms = float(self.settings.get('latency_warn_ms', 1500))
+        degraded_ms = float(self.settings.get('latency_degraded_ms', 1100))
+        degraded_thresh = int(self.settings.get('degraded_streak_threshold', 3))
         while True:
             self.check_profile_update()
             if self.force_rescore or (self.last_rescore > 0 and time.time() - self.last_rescore >= int(self.settings['rescore_interval_sec'])):
@@ -768,25 +797,39 @@ class Watchdog:
                 pass
 
             ok, ttfb_ms = probe_http(main_proxy, self.settings['probe_url'], timeout_s=3.5)
-            healthy = bool(ok and (ttfb_ms is not None) and ttfb_ms < float(self.settings['latency_warn_ms']))
-            self.probe_window.append(healthy)
+            hard_ok = bool(ok and (ttfb_ms is not None) and ttfb_ms < warn_ms)
+            self.probe_window.append(hard_ok)
+            if ok and ttfb_ms is not None:
+                self.recent_ttfbs.append(ttfb_ms)
             self.last_probe = {
                 'time': time.strftime('%Y-%m-%d %H:%M:%S'),
                 'ok': ok,
                 'ttfb_ms': ttfb_ms,
             }
-            if healthy:
+            if hard_ok:
                 self.fail_streak = 0
+                if ttfb_ms >= degraded_ms:
+                    self.degraded_streak += 1
+                    med3 = statistics.median(self.recent_ttfbs)
+                    log(f'Brownout watch on {self.active_node} ({self._entry_of(self.active_node)}): ttfb={ttfb_ms}ms med3={med3:.0f}ms ({self.degraded_streak}/{degraded_thresh})')
+                    if self.degraded_streak >= degraded_thresh and med3 >= degraded_ms:
+                        self.failover(f'brownout(med={med3:.0f}ms)', is_soft=True, cur_ttfb_ms=med3)
+                else:
+                    self.degraded_streak = 0
             else:
                 self.fail_streak += 1
+                self.degraded_streak += 1
                 win_fails = sum(1 for x in self.probe_window if not x)
-                reason = 'probe_timeout' if not ok else f'high_latency({ttfb_ms}ms)'
+                is_timeout = not ok
+                reason = 'probe_timeout' if is_timeout else f'high_latency({ttfb_ms}ms)'
                 log(f'Health check issue on {self.active_node} ({self._entry_of(self.active_node)}): {reason} (streak={self.fail_streak}/{self.settings["fail_threshold"]}, win_fails={win_fails}/{len(self.probe_window)})')
                 if self.fail_streak >= int(self.settings['fail_threshold']) or win_fails >= flap_thresh:
-                    self.failover(reason if self.fail_streak >= int(self.settings['fail_threshold']) else f'flapping({win_fails}/{len(self.probe_window)})')
+                    f_reason = reason if self.fail_streak >= int(self.settings['fail_threshold']) else f'flapping({win_fails}/{len(self.probe_window)})'
+                    self.failover(f_reason, is_soft=(not is_timeout), cur_ttfb_ms=(ttfb_ms if not is_timeout else None))
 
             self._save_state()
-            sleep_sec = int(self.settings.get('fast_recheck_sec', 2)) if self.fail_streak > 0 else int(self.settings['probe_interval_sec'])
+            fast_mode = (self.fail_streak > 0) or (self.degraded_streak >= max(1, degraded_thresh - 1))
+            sleep_sec = int(self.settings.get('fast_recheck_sec', 2)) if fast_mode else int(self.settings['probe_interval_sec'])
             for _ in range(sleep_sec):
                 if self.force_rescore:
                     break
